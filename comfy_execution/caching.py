@@ -12,7 +12,9 @@ from abc import ABC, abstractmethod
 
 import nodes
 
+from comfy_api.internal import _ComfyNodeInternal
 from comfy_execution.graph_utils import is_link
+from comfy_execution.cache_provider import _contains_self_unequal, _serialize_cache_key
 
 NODE_CLASS_CONTAINS_UNIQUE_ID: Dict[str, bool] = {}
 
@@ -85,6 +87,9 @@ class CacheKeySetInputSignature(CacheKeySet):
         super().__init__(dynprompt, node_ids, is_changed_cache)
         self.dynprompt = dynprompt
         self.is_changed_cache = is_changed_cache
+        self.signatures = {}
+        self.descendant_signatures = {}
+        self.tokens = {}
 
     def include_node_id_in_input(self) -> bool:
         return False
@@ -100,18 +105,42 @@ class CacheKeySetInputSignature(CacheKeySet):
             self.subcache_keys[node_id] = (node_id, node["class_type"])
 
     async def get_node_signature(self, dynprompt, node_id):
-        signature = []
-        ancestors, order_mapping = self.get_ordered_ancestry(dynprompt, node_id)
-        signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
-        for ancestor_id in ancestors:
-            signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))
-        return to_hashable(signature)
+        # Each node is signed once, ancestors first, from an explicit stack. An
+        # ancestor still on the stack is a cycle, left for the execution list.
+        stack = [node_id]
+        visiting = set()
+        while stack:
+            current = stack[-1]
+            if current in self.signatures:
+                stack.pop()
+                continue
+            visiting.add(current)
+            pending = [ancestor_id for ancestor_id in self.get_link_ancestors(dynprompt, current)
+                       if ancestor_id not in self.signatures and ancestor_id not in visiting]
+            if pending:
+                stack.extend(pending)
+                continue
+            self.signatures[current] = await self.get_immediate_node_signature(dynprompt, current)
+            stack.pop()
+        return self.signatures[node_id]
 
-    async def get_immediate_node_signature(self, dynprompt, node_id, ancestor_order_mapping):
+    def ancestor_token(self, ancestor_id):
+        # A link carries a digest of the ancestor's signature, so a key holds
+        # its whole ancestry without nesting. A signature with a value that is
+        # never equal to itself, such as a NaN fingerprint, or one that does not
+        # serialize gets a fresh NaN so its descendants never match across
+        # prompts either.
+        if ancestor_id not in self.tokens:
+            signature = self.descendant_signatures.get(ancestor_id, self.signatures.get(ancestor_id))
+            token = None if signature is None or _contains_self_unequal(signature) else _serialize_cache_key(signature)
+            self.tokens[ancestor_id] = float("NaN") if token is None else token
+        return self.tokens[ancestor_id]
+
+    async def get_immediate_node_signature(self, dynprompt, node_id):
         if not dynprompt.has_node(node_id):
             # This node doesn't exist -- we can't cache it.
-            return [float("NaN")]
-        node = dynprompt.get_node(node_id)
+            return to_hashable([float("NaN")])
+        node = dynprompt.get_node_without_override(node_id)
         class_type = node["class_type"]
         class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
         signature = [class_type, await self.is_changed_cache.get(node_id)]
@@ -121,32 +150,20 @@ class CacheKeySetInputSignature(CacheKeySet):
         for key in sorted(inputs.keys()):
             if is_link(inputs[key]):
                 (ancestor_id, ancestor_socket) = inputs[key]
-                ancestor_index = ancestor_order_mapping[ancestor_id]
-                signature.append((key,("ANCESTOR", ancestor_index, ancestor_socket)))
+                signature.append((key, ("ANCESTOR", self.ancestor_token(ancestor_id), ancestor_socket)))
             else:
                 signature.append((key, inputs[key]))
-        return signature
+        # Start Loop's NaN fingerprint only makes it expand on every run. With
+        # cache_iterations on, its descendants are keyed on its inputs alone.
+        if inputs.get("cache_iterations") is True and issubclass(class_def, _ComfyNodeInternal) and class_def.GET_SCHEMA().loop_boundary == "start":
+            self.descendant_signatures[node_id] = to_hashable(signature[:1] + signature[2:])
+        return to_hashable(signature)
 
-    # This function returns a list of all ancestors of the given node. The order of the list is
-    # deterministic based on which specific inputs the ancestor is connected by.
-    def get_ordered_ancestry(self, dynprompt, node_id):
-        ancestors = []
-        order_mapping = {}
-        self.get_ordered_ancestry_internal(dynprompt, node_id, ancestors, order_mapping)
-        return ancestors, order_mapping
-
-    def get_ordered_ancestry_internal(self, dynprompt, node_id, ancestors, order_mapping):
+    def get_link_ancestors(self, dynprompt, node_id):
         if not dynprompt.has_node(node_id):
-            return
-        inputs = dynprompt.get_node(node_id)["inputs"]
-        input_keys = sorted(inputs.keys())
-        for key in input_keys:
-            if is_link(inputs[key]):
-                ancestor_id = inputs[key][0]
-                if ancestor_id not in order_mapping:
-                    ancestors.append(ancestor_id)
-                    order_mapping[ancestor_id] = len(ancestors) - 1
-                    self.get_ordered_ancestry_internal(dynprompt, ancestor_id, ancestors, order_mapping)
+            return []
+        inputs = dynprompt.get_node_without_override(node_id)["inputs"]
+        return [inputs[key][0] for key in sorted(inputs.keys()) if is_link(inputs[key])]
 
 class BasicCache:
     def __init__(self, key_class, enable_providers=False):
@@ -212,6 +229,10 @@ class BasicCache:
         assert self.initialized
         cache_key = self.cache_key_set.get_data_key(node_id)
         self.cache[cache_key] = value
+
+    # Drops a node's entry mid-prompt, used for outputs that can never be reused.
+    def remove_local(self, node_id):
+        self.cache.pop(self.cache_key_set.get_data_key(node_id), None)
 
     async def _set_immediate(self, node_id, value):
         assert self.initialized
@@ -403,6 +424,11 @@ class HierarchicalCache(BasicCache):
         assert cache is not None
         BasicCache.set_local(cache, node_id, value)
 
+    def remove_local(self, node_id):
+        cache = self._get_cache_for(node_id)
+        if cache is not None:
+            BasicCache.remove_local(cache, node_id)
+
     async def ensure_subcache_for(self, node_id, children_ids):
         cache = self._get_cache_for(node_id)
         assert cache is not None
@@ -432,6 +458,9 @@ class NullCache:
         pass
 
     def set_local(self, node_id, value):
+        pass
+
+    def remove_local(self, node_id):
         pass
 
     async def ensure_subcache_for(self, node_id, children_ids):
@@ -465,7 +494,20 @@ class LRUCache(BasicCache):
 
     async def get(self, node_id):
         self._mark_used(node_id)
+        self._mark_expanded_used(self.cache_key_set.get_data_key(node_id))
         return await self._get_immediate(node_id)
+
+    # A cached parent doesn't expand again, so the nodes it expanded into are marked used through it.
+    def _mark_expanded_used(self, cache_key):
+        seen = set()
+        stack = list(self.children.get(cache_key, ()))
+        while stack:
+            key = stack.pop()
+            if key in seen or key not in self.cache:
+                continue
+            seen.add(key)
+            self.used_generation[key] = self.generation
+            stack.extend(self.children.get(key, ()))
 
     def _mark_used(self, node_id):
         cache_key = self.cache_key_set.get_data_key(node_id)
@@ -479,6 +521,13 @@ class LRUCache(BasicCache):
     def set_local(self, node_id, value):
         self._mark_used(node_id)
         BasicCache.set_local(self, node_id, value)
+
+    def remove_local(self, node_id):
+        # Also clear the entry's bookkeeping, which eviction would otherwise do.
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        self.cache.pop(cache_key, None)
+        self.used_generation.pop(cache_key, None)
+        self.children.pop(cache_key, None)
 
     async def ensure_subcache_for(self, node_id, children_ids):
         # Just uses subcaches for tracking 'live' nodes
@@ -525,6 +574,7 @@ class RAMPressureCache(LRUCache):
     def __init__(self, key_class, enable_providers=False):
         super().__init__(key_class, 0, enable_providers=enable_providers)
         self.timestamps = {}
+        self.expanded = set()
         self.active_evictions = False
         self.full_evictions = False
 
@@ -537,7 +587,10 @@ class RAMPressureCache(LRUCache):
         self._clean_subcaches()
 
     async def set(self, node_id, value):
-        self.timestamps[self.cache_key_set.get_data_key(node_id)] = time.time()
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        self.timestamps[cache_key] = time.time()
+        if self.dynprompt.get_parent_node_id(node_id) is not None:
+            self.expanded.add(cache_key)
         await super().set(node_id, value)
 
     async def get(self, node_id):
@@ -545,8 +598,17 @@ class RAMPressureCache(LRUCache):
         return await super().get(node_id)
 
     def set_local(self, node_id, value):
-        self.timestamps[self.cache_key_set.get_data_key(node_id)] = time.time()
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        self.timestamps[cache_key] = time.time()
+        if self.dynprompt.get_parent_node_id(node_id) is not None:
+            self.expanded.add(cache_key)
         super().set_local(node_id, value)
+
+    def remove_local(self, node_id):
+        cache_key = self.cache_key_set.get_data_key(node_id)
+        self.timestamps.pop(cache_key, None)
+        self.expanded.discard(cache_key)
+        super().remove_local(node_id)
 
     def ram_release(self, target, free_active=False, min_entry_size=0):
         if virtual_memory_available() >= target:
@@ -555,7 +617,10 @@ class RAMPressureCache(LRUCache):
         clean_list = []
 
         for key, cache_entry in self.cache.items():
-            if not free_active and self.used_generation[key] == self.generation:
+            # Expanded nodes are only marked used when their parent expands again,
+            # so the previous run's are kept until then.
+            if not free_active and (self.used_generation[key] == self.generation or
+                                    (self.used_generation[key] == self.generation - 1 and key in self.expanded)):
                 continue
 
             if all_outputs_dynamic(cache_entry.outputs) and self.used_generation[key] == self.generation:
@@ -611,6 +676,7 @@ class RAMPressureCache(LRUCache):
             del self.cache[key]
             self.used_generation.pop(key, None)
             self.timestamps.pop(key, None)
+            self.expanded.discard(key)
             self.children.pop(key, None)
             freed += ram_usage
         if freed and free_active:

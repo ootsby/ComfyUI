@@ -355,11 +355,11 @@ class BasicCache:
             _logger.warning(f"Failed to build cache context for node {node_id}: {e}")
             return None
 
-    async def _ensure_subcache(self, node_id, children_ids):
+    async def _ensure_subcache(self, node_id, children_ids, key_class=None):
         subcache_key = self.cache_key_set.get_subcache_key(node_id)
         subcache = self.subcaches.get(subcache_key, None)
         if subcache is None:
-            subcache = BasicCache(self.key_class)
+            subcache = BasicCache(key_class or self.key_class)
             self.subcaches[subcache_key] = subcache
         await subcache.set_prompt(self.dynprompt, children_ids, self.is_changed_cache)
         return subcache
@@ -530,8 +530,8 @@ class LRUCache(BasicCache):
         self.children.pop(cache_key, None)
 
     async def ensure_subcache_for(self, node_id, children_ids):
-        # Just uses subcaches for tracking 'live' nodes
-        await super()._ensure_subcache(node_id, children_ids)
+        # Just uses subcaches for tracking 'live' nodes, so they key by id; the children's keys are added below
+        await super()._ensure_subcache(node_id, children_ids, CacheKeySetID)
 
         await self.cache_key_set.add_keys(children_ids)
         self._mark_used(node_id)

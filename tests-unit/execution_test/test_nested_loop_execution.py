@@ -1,3 +1,4 @@
+import contextvars
 import copy
 import gc
 import weakref
@@ -10,6 +11,7 @@ import comfy_extras.nodes_loop as nodes_loop
 from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.validation import validate_loops
+from comfy_execution.utils import current_prompt_id
 from execution import CacheType, PromptExecutor
 
 
@@ -364,15 +366,22 @@ def register_internal_loop_nodes(monkeypatch):
         starts = {node_id for node_id, node in prompt.items() if node["class_type"] == "StartLoop"}
         ends = {node_id for node_id, node in prompt.items() if node["class_type"] == "EndLoop"}
         validate_loops(prompt, set(execute_outputs), prompt, starts, ends)
-        execute(executor, prompt, prompt_id, extra_data, execute_outputs)
+        return execute(executor, prompt, prompt_id, extra_data, execute_outputs)
 
     monkeypatch.setattr(PromptExecutor, "execute", execute_validated)
 
 
+def cached_output(executor, prompt_id, node_id):
+    """Look the node up under the prompt that bound it, as the executor does."""
+    context = contextvars.copy_context()
+    context.run(current_prompt_id.set, prompt_id)
+    return context.run(executor.caches.outputs.get_local, node_id)
+
+
 def execute_prompt(prompt, prompt_id, outputs):
     executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
-    executor.execute(prompt, prompt_id, execute_outputs=outputs)
-    assert executor.success
+    run = executor.execute(prompt, prompt_id, execute_outputs=outputs)
+    assert run.success
     return executor
 
 
@@ -500,9 +509,8 @@ def test_loop_executes_multiple_termination_branches_each_iteration():
         },
     }
 
-    executor = execute_prompt(prompt, "multiple-termination-loop-test", ["first", "second"])
+    execute_prompt(prompt, "multiple-termination-loop-test", ["first", "second"])
 
-    assert executor.success
     assert Increment.calls == [1, 2]
     assert CapturePassthroughFirst.values == [1, 2]
     assert CapturePassthroughSecond.values == [(1, False), (2, True)]
@@ -618,7 +626,7 @@ def test_empty_loop_skips_body(mode_inputs):
     executor = execute_prompt(prompt, "empty-loop-test", ["preview"])
     assert Increment.calls == []
     assert CapturePassthrough.values == []
-    assert executor.caches.outputs.get_local("close") is not None
+    assert cached_output(executor, "empty-loop-test", "close") is not None
 
 
 @pytest.mark.parametrize(
@@ -682,12 +690,12 @@ def test_iteration_cache_policy_and_end_cache(cache_iterations, expected_calls):
     second_prompt = copy.deepcopy(prompt)
     executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
 
-    executor.execute(prompt, "loop-cache-first", execute_outputs=["capture"])
-    assert executor.success
-    assert executor.caches.outputs.get_local("close") is not None
-    executor.execute(second_prompt, "loop-cache-second", execute_outputs=["capture"])
+    run = executor.execute(prompt, "loop-cache-first", execute_outputs=["capture"])
+    assert run.success
+    assert cached_output(executor, "loop-cache-first", "close") is not None
+    run = executor.execute(second_prompt, "loop-cache-second", execute_outputs=["capture"])
 
-    assert executor.success
+    assert run.success
     assert Increment.calls == expected_calls
     # With cache_iterations on, the unchanged End Loop comes from cache and the loop does not expand again.
     assert Progress.messages == [
@@ -731,10 +739,10 @@ def test_shorter_loop_reuses_first_iteration_unless_body_reads_is_last(body, fir
     shorter["loop"]["inputs"]["mode.num_iterations"] = 1
     executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
 
-    executor.execute(prompt, "loop-length-first", execute_outputs=["close"])
-    executor.execute(shorter, "loop-length-second", execute_outputs=["close"])
+    run = executor.execute(prompt, "loop-length-first", execute_outputs=["close"])
+    run = executor.execute(shorter, "loop-length-second", execute_outputs=["close"])
 
-    assert executor.success
+    assert run.success
     assert Increment.calls.count(1) + [values[0] for values in CaptureLoopState.values].count(0) == first_iteration_runs
 
 
@@ -757,10 +765,10 @@ def chained_loops(value, first_cache_iterations=True):
 def test_cached_loop_iteration_follows_a_change_in_an_upstream_loop(cache_type):
     Capture.values = []
     executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 10, "ram": 0, "ram_inactive": 0})
-    executor.execute(chained_loops(1), "upstream-loop-first", execute_outputs=["capture"])
-    executor.execute(chained_loops(10), "upstream-loop-second", execute_outputs=["capture"])
+    run = executor.execute(chained_loops(1), "upstream-loop-first", execute_outputs=["capture"])
+    run = executor.execute(chained_loops(10), "upstream-loop-second", execute_outputs=["capture"])
 
-    assert executor.success
+    assert run.success
     assert Capture.values == [3, 12]
 
 
@@ -770,8 +778,8 @@ def test_loop_fed_by_an_unchanged_loop_comes_from_cache(cache_type, first_cache_
     Increment.calls = []
     executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 10, "ram": 0, "ram_inactive": 0})
     for prompt_id in ("unchanged-loop-first", "unchanged-loop-second"):
-        executor.execute(chained_loops(1, first_cache_iterations), prompt_id, execute_outputs=["capture"])
-        assert executor.success
+        run = executor.execute(chained_loops(1, first_cache_iterations), prompt_id, execute_outputs=["capture"])
+        assert run.success
 
     assert Increment.calls == expected_calls
 
@@ -795,10 +803,10 @@ def test_uncached_iterations_release_their_outputs(cache_type, cache_iterations)
         "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
     }
     executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
-    executor.execute(prompt, "loop-release", execute_outputs=["capture"])
+    run = executor.execute(prompt, "loop-release", execute_outputs=["capture"])
     gc.collect()
 
-    assert executor.success
+    assert run.success
     assert Capture.values == [0, 1, 2]
     assert len(MakeBlob.refs) == 3
     # Each iteration's blob is held only by the output cache, so it survives the prompt only when iterations are cached.
@@ -821,10 +829,10 @@ def test_uncached_outer_iterations_release_outputs_read_by_an_inner_loop(cache_t
         "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
     }
     executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
-    executor.execute(prompt, "nested-loop-release", execute_outputs=["capture"])
+    run = executor.execute(prompt, "nested-loop-release", execute_outputs=["capture"])
     gc.collect()
 
-    assert executor.success
+    assert run.success
     assert Capture.values == [0, 1]
     # The inner Start Loop inhibits its template body, whose copy of "value" reads the outer iteration's blob.
     assert [ref() is not None for ref in MakeBlob.refs] == [False, False]
@@ -855,11 +863,11 @@ def test_iteration_cache_still_expands_when_only_termination_is_requested():
     second_prompt = copy.deepcopy(prompt)
     executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
 
-    executor.execute(prompt, "termination-cache-first", execute_outputs=["preview"])
-    assert executor.success
-    executor.execute(second_prompt, "termination-cache-second", execute_outputs=["preview"])
+    run = executor.execute(prompt, "termination-cache-first", execute_outputs=["preview"])
+    assert run.success
+    run = executor.execute(second_prompt, "termination-cache-second", execute_outputs=["preview"])
 
-    assert executor.success
+    assert run.success
     assert Increment.calls == [1, 2]
     assert CapturePassthrough.values == [1, 2]
 

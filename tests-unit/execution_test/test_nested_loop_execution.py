@@ -712,6 +712,7 @@ def test_cached_loop_start_expands_again_when_body_changes():
 
 def run_uncached_blob_loop(cache_type, nodes_in_loop, output, **close_inputs):
     MakeBlob.refs = []
+    MakeBlob.alive = []
     Capture.values = []
     prompt = {
         "loop": {"class_type": "StartLoop", "inputs": {"mode": "simple", "mode.num_iterations": 3, "cache_iterations": False}},
@@ -728,6 +729,8 @@ def run_uncached_blob_loop(cache_type, nodes_in_loop, output, **close_inputs):
     assert run.success
     # Every blob was made once, and none is still cached.
     assert [ref() for ref in MakeBlob.refs] == [None, None, None]
+    # Each was freed during the run, before the next one was made, unless the next iteration reads it.
+    assert MakeBlob.alive == ([0, 1, 1] if close_inputs.get("next_iteration_value") == ["blob", 0] else [0, 0, 0])
     return Capture.values
 
 
@@ -1066,6 +1069,7 @@ class Blob:
 
 class MakeBlob:
     refs = []
+    alive = [] # How many earlier blobs were still in memory when each one was made
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1075,6 +1079,7 @@ class MakeBlob:
     FUNCTION = "execute"
 
     def execute(self, value):
+        self.alive.append(sum(ref() is not None for ref in self.refs))
         blob = Blob(value)
         self.refs.append(weakref.ref(blob))
         return (blob,)
@@ -1126,6 +1131,7 @@ class UnusedLazyInput:
 @pytest.mark.parametrize("cache_iterations", [False, True])
 def test_uncached_iterations_release_their_outputs(cache_type, cache_iterations):
     MakeBlob.refs = []
+    MakeBlob.alive = []
     Capture.values = []
     prompt = {
         "loop": {
@@ -1150,11 +1156,13 @@ def test_uncached_iterations_release_their_outputs(cache_type, cache_iterations)
     # Each iteration's blob is held only by the output cache, so it survives the prompt only when iterations are cached.
     kept = [ref() is not None for ref in MakeBlob.refs]
     assert kept == [cache_iterations and cache_type != CacheType.NONE] * 3
+    assert MakeBlob.alive == ([0, 1, 2] if kept[0] else [0, 0, 0])
 
 
 @pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
 def test_uncached_outer_iterations_release_outputs_read_by_an_inner_loop(cache_type):
     MakeBlob.refs = []
+    MakeBlob.alive = []
     Capture.values = []
     loop = {"mode": "simple", "mode.num_iterations": 2, "cache_iterations": False}
     prompt = {
@@ -1174,3 +1182,4 @@ def test_uncached_outer_iterations_release_outputs_read_by_an_inner_loop(cache_t
     assert Capture.values == [0, 1]
     # The inner Start Loop inhibits its template body, whose copy of "value" reads the outer iteration's blob.
     assert [ref() is not None for ref in MakeBlob.refs] == [False, False]
+    assert MakeBlob.alive == [0, 0]
